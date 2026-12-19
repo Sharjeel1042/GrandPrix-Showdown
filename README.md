@@ -77,17 +77,6 @@ npm run diag -- <trackId> [easy|medium|hard]   # per-car breakdown of one 10-car
 
 In practice and qualifying the pause menu also has **End session**, which shows the classification so far.
 
-## Submitting to CrazyGames
-1. `npm run check` (all green), then `npm run browser-test` if Chrome is available.
-2. Zip the **contents** of `dist/` (index.html at the zip root). PowerShell:
-   `Compress-Archive -Path dist\* -DestinationPath grand-prix-showdown.zip -Force`
-3. Upload as an HTML5 game. In the submission flow, choose **Progress Save: "Yes, using the Data Module from the
-   CrazyGames SDK"** (otherwise the SDK data calls throw `dataModuleDisabled`; the game then falls back to
-   localStorage automatically).
-4. Test in the CrazyGames Preview tool: gameplay start/stop events, midgame ad between races, saves, mobile.
-
-See `SUBMISSION.md` for the full checklist, title ideas, description, tags and thumbnail suggestions.
-
 ## Project layout
 ```
 src/core      loop helpers, state machine, disposal, math
