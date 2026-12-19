@@ -13,7 +13,8 @@
     "size": "tsx src/tests/sizeCheck.ts",
     "browser-test": "tsx src/tests/browser.ts",
     "check": "npm run validate && npm run sim && npm run build && npm run size",
-    "diag": "tsx src/tests/diag.ts"
+    "diag": "tsx src/tests/diag.ts",
+    "package": "npm run build && tsx scripts/package.ts"
   },
   "dependencies": {
     "three": "^0.187.0"

@@ -21,6 +21,10 @@ Open-wheel arcade racer for CrazyGames. TypeScript (strict, noUnusedLocals/Param
   contact (`CarSim.damage(amount, dirX, dirZ)`); one crash counts once (`DAMAGE.hitWindow`). Effects are real physics
   for every car: front wing = less turn-in grip (understeer), sidepods = drag (top speed / acceleration), rear wing =
   lost downforce. The AI scales its corner speeds by `CarSim.cornerSpeedMul()` and avoids contact (`AI_AVOID`).
+  Hard racecraft (`DifficultyDef`: `cornerScale`/`brakeScale` above 1, `holdInside`, `brakeAttack`, `coverInside`):
+  corners above the safe speed, brakes later, lunges up the inside under braking, holds the inside line alongside and
+  covers the inside before braking zones. For every difficulty a car never aims closer than `AI_AVOID.room` to a
+  car overlapping it, so racing stays hard but without deliberate contact.
   `npm run sim` fails if a destroyed part does not cost lap time. The player's engineer (`Game.engineerRadio`) reports
   each part once per stint and calls them in when damage is extensive; the HUD shows a damage diagram, not a health bar.
 - Pit crews (`src/game/PitCrew.ts`): one InstancedMesh, team colours, around the car's real parked pose.

@@ -18,6 +18,8 @@ export interface RaceView {
   readonly racing: boolean;
   /** Index of the human player, -1 if none. */
   readonly playerIndex: number;
+  /** Race clock (s since the start). */
+  readonly time: number;
 }
 
 export class AIDriver {
@@ -30,6 +32,10 @@ export class AIDriver {
   private profileBoost: Float32Array | null = null;
   private tactical = 0; // extra lateral offset (overtake / defend)
   private tacticalTarget = 0;
+  /** Car being attacked up the inside under braking (-1 = none), the side (+1 right) and how long it has lasted. */
+  lunge = -1;
+  private lungeSide = 1;
+  private lungeTime = 0;
   private mistakeTime = 0;
   private mistakeKind = 0;
   private stuckTime = 0;
@@ -47,15 +53,15 @@ export class AIDriver {
     this.path = line.path;
     this.diff = diff;
     this.rng = new Rng(seed);
-    this.profile = line.profile(car.def, diff.cornerScale);
+    this.profile = line.profile(car.def, diff.cornerScale, diff.brakeScale);
     const eff = car.def.ability.effect;
-    if (eff.gripMul || eff.brakeMul) this.profileBoost = line.profile(car.def, diff.cornerScale * (eff.gripMul ?? 1), eff.brakeMul ?? 1);
+    if (eff.gripMul || eff.brakeMul) this.profileBoost = line.profile(car.def, diff.cornerScale * (eff.gripMul ?? 1), diff.brakeScale * (eff.brakeMul ?? 1));
     car.powerScale = diff.powerScale;
   }
 
   setDifficulty(diff: DifficultyDef): void {
     this.diff = diff;
-    this.profile = this.line.profile(this.car.def, diff.cornerScale);
+    this.profile = this.line.profile(this.car.def, diff.cornerScale, diff.brakeScale);
     this.car.powerScale = diff.powerScale;
   }
 
@@ -70,13 +76,28 @@ export class AIDriver {
     const myIdx = car.index;
     const myProg = race.progress[myIdx];
 
+    // ---- Next corner: which way it turns (+1 = right) and whether its braking zone is coming up (racecraft).
+    const prof = car.abilityActive && this.profileBoost ? this.profileBoost : this.profile;
+    let cornerK = 0;
+    const cornerLook = 25 + v * 1.4;
+    for (let d = 10; d <= cornerLook; d += 10) {
+      const k = line.curvAt(s + d);
+      if (Math.abs(k) > Math.abs(cornerK)) cornerK = k;
+    }
+    const cornerSide = Math.abs(cornerK) > AVOID.cornerCurv ? Math.sign(cornerK) : 0;
+    const brakingAhead = line.speedAt(prof, s + AVOID.brakeLook + v * AVOID.brakeLookPerMs) < v - AVOID.brakeMargin;
+
     // ---- Traffic awareness
     let aheadGap = Infinity, aheadIdx = -1;
     let pathGap = Infinity, pathIdx = -1; // nearest car ahead overlapping our path (even nose-to-tail close)
+    let aheadCount = 0; // cars ahead within lunge range (a lunge only goes for a lone car)
     let behindGap = Infinity, behindIdx = -1;
     let alongside = false;
     let yielding = false; // alongside and mostly behind the other car
+    let holding = false; // alongside on the inside of the corner and keeping the line (Hard)
     let repel = 0; // lateral push away from cars alongside
+    // Leave room: never aim closer than AVOID.room to a car overlapping us (no turning in on it).
+    let latMin = -Infinity, latMax = Infinity;
     const cars = race.cars;
     for (let j = 0; j < cars.length; j++) {
       if (j === myIdx) continue;
@@ -87,12 +108,22 @@ export class AIDriver {
         if (gap > 4.5) { aheadGap = gap; aheadIdx = j; }
       }
       if (gap > 0.6 && gap < pathGap && Math.abs(latDiff) < AVOID.pathWidth && !o.ghost) { pathGap = gap; pathIdx = j; }
+      if (gap > 0 && gap < AVOID.attackGap + 8 && Math.abs(latDiff) < 8 && !o.ghost) aheadCount++;
       if (Math.abs(gap) <= 5.5 && Math.abs(latDiff) < 3.6 && !o.ghost) {
         alongside = true;
         // Give each other room: push away proportionally to the overlap.
         const side = latDiff > 0 ? -1 : latDiff < 0 ? 1 : (myIdx < j ? -1 : 1);
         repel += side * (3.6 - Math.abs(latDiff)) * AVOID.repel;
-        if (gap > AVOID.yieldGap && Math.abs(latDiff) < 2.9) yielding = true;
+        if (Math.abs(gap) <= AVOID.roomGap) {
+          if (latDiff > 0) latMax = Math.min(latMax, o.q.lateral - AVOID.room);
+          else latMin = Math.max(latMin, o.q.lateral + AVOID.room);
+        }
+        if (gap > AVOID.yieldGap && Math.abs(latDiff) < 2.9) {
+          // On the inside of the corner a Hard driver keeps its line; otherwise the car behind lifts.
+          const inside = cornerSide !== 0 && -latDiff * cornerSide > 0.5;
+          if (this.diff.holdInside && inside) holding = true;
+          else yielding = true;
+        }
       }
       if (gap < -4.5 && gap > -22 && -gap < behindGap) { behindGap = -gap; behindIdx = j; }
     }
@@ -103,8 +134,23 @@ export class AIDriver {
     const straight = lookCurv < 1 / 300;
     const ghost = car.ghost;
     const aheadClosing = aheadIdx >= 0 ? v - Math.max(0, cars[aheadIdx].speed) : 0;
-    // Start the move out of the slower car's wake earlier the faster we close on it (contact now means damage).
-    if (aheadIdx >= 0 && !ghost && aheadGap < 14 + this.diff.aggression * 14 + Math.max(0, aheadClosing) * AVOID.passLead) {
+    // Late-braking attack (Hard): commit to the inside of the next corner until the pass is done or we drop back.
+    if (this.lunge >= 0) {
+      const lead = race.progress[this.lunge] - myProg;
+      this.lungeTime += dt;
+      if (lead < -AVOID.lungeDone || lead > AVOID.attackGap + 10 || this.lungeTime > AVOID.lungeMax || ghost) this.lunge = -1;
+    }
+    if (this.lunge < 0 && this.diff.brakeAttack > 1 && aheadIdx >= 0 && !ghost && cornerSide !== 0 && !alongside
+        && aheadGap < AVOID.attackGap && aheadClosing > AVOID.lungeClosing && aheadCount === 1
+        && race.racing && race.time > AVOID.lungeAfter) {
+      this.lunge = aheadIdx;
+      this.lungeSide = cornerSide;
+      this.lungeTime = 0;
+    }
+    if (this.lunge >= 0) {
+      const o = cars[this.lunge];
+      this.tacticalTarget = clamp(o.q.lateral + this.lungeSide * AVOID.attackLat - lineOff, -hw * 1.6, hw * 1.6);
+    } else if (aheadIdx >= 0 && !ghost && aheadGap < 14 + this.diff.aggression * 14 + Math.max(0, aheadClosing) * AVOID.passLead) {
       const closing = aheadClosing;
       const o = cars[aheadIdx];
       if (closing > -1.5) {
@@ -115,6 +161,10 @@ export class AIDriver {
         const want = oLat + side * 3.4 - lineOff;
         this.tacticalTarget = clamp(want, -hw * 1.6, hw * 1.6);
       }
+    } else if (this.diff.coverInside && behindIdx >= 0 && !alongside && cornerSide !== 0 && brakingAhead
+        && behindGap > AVOID.defendMin && behindGap < AVOID.coverMax) {
+      // Cover the inside before the braking zone while the attacker is still far enough back to react.
+      this.tacticalTarget = cornerSide * AVOID.coverLat;
     } else if (behindIdx >= 0 && !alongside && straight && this.diff.aggression > 0.4 && behindGap > AVOID.defendMin && behindGap < AVOID.defendMax) {
       // Defend: cover the attacker's side a little, only while it is far enough back to react (no chopping).
       const att = cars[behindIdx];
@@ -124,7 +174,7 @@ export class AIDriver {
       this.tacticalTarget = 0;
     }
     if (alongside && !ghost) this.tacticalTarget += repel;
-    this.tactical += (this.tacticalTarget - this.tactical) * Math.min(1, dt * (alongside ? 3 : 1.6));
+    this.tactical += (this.tacticalTarget - this.tactical) * Math.min(1, dt * (alongside || this.lunge >= 0 ? 3 : 1.6));
     const lim = hw - PHYS.carHalfWidth - 0.4;
 
     // ---- Mistakes (late braking / running wide)
@@ -143,7 +193,8 @@ export class AIDriver {
     // ---- Steering: pure pursuit on the line
     const look = 7 + v * 0.3;
     const ts = s + look;
-    const tOff = clamp(line.offsetAt(ts) + this.tactical + mistakeOff, -lim, lim);
+    let tOff = clamp(line.offsetAt(ts) + this.tactical + mistakeOff, -lim, lim);
+    if (latMin <= latMax) tOff = clamp(tOff, latMin, latMax);
     const n = path.count;
     const f = path.wrapS(ts) / (path.length / n);
     const ia = Math.floor(f) % n;
@@ -171,7 +222,6 @@ export class AIDriver {
     steer -= car.yawRate * 0.02 * Math.min(1, v / 30);
 
     // ---- Speed target
-    const prof = car.abilityActive && this.profileBoost ? this.profileBoost : this.profile;
     let target = line.speedAt(prof, s + v * 0.1 + 2) * mistakeSpeed;
     // A damaged car has less cornering grip (front / rear wing): slow down to what it can still carry.
     target *= car.cornerSpeedMul(target);
@@ -187,8 +237,11 @@ export class AIDriver {
       const room = pathGap - AVOID.gap - v * AVOID.gapPerMs;
       target = Math.min(target, ov + Math.sqrt(Math.max(0, 2 * AVOID.decel * room)));
     }
-    // Side by side in a corner: the car that is behind yields rather than leaning on the other one.
-    if (alongside && !straight) target *= yielding ? AVOID.yieldMul : 0.985;
+    // Lunging up the inside: brake later once out of the other car's path (the path cap below still applies).
+    if (this.lunge >= 0 && Math.abs(cars[this.lunge].q.lateral - q.lateral) >= AVOID.lungeClear) target *= this.diff.brakeAttack;
+    // Side by side in a corner: the car that is behind yields rather than leaning on the other one, unless it is a
+    // Hard driver holding the inside line.
+    if (alongside && !straight && !holding) target *= yielding ? AVOID.yieldMul : 0.985;
 
     let throttle = 0, brake = 0;
     const err = target - v;
